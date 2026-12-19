@@ -5,17 +5,13 @@ triggers an out-of-bounds texture draw call in wlroots.
 
 ## The bug
 
-Sway 1.10.x (with wlroots 0.18) crashes when Chrome/Chromium — running in
-native Wayland mode — performs certain operations: right-clicking, toggling
-fullscreen, resizing windows, or loading a page with a very long title. The
-crash kills the entire compositor, taking all running applications with it.
+On Debian 13 (trixie), with sway 1.10.1 and wlroots 0.18.2, Chrome/Chromium
+running in native Wayland mode can crash sway, taking all running applications
+with it. Reported triggers include right-clicking, scrolling, toggling
+fullscreen, resizing windows, and loading a page with a very long title. Other
+applications can trigger it too.
 
-The root cause is in `sway_text_node.c`: `max_width` was applied to the source
-box used for rendering, but not to the Cairo surface backing it. This allows
-the Cairo surface to grow to arbitrarily large dimensions, which then causes
-`cairo_image_surface_create` to fail. Sway proceeds to use the resulting
-invalid surface as a texture, and wlroots catches the inconsistency with a
-hard assertion in `render/pass.c`:
+The crash is a hard assertion in wlroots' `render/pass.c`:
 
 ```
 sway: render/pass.c:23: wlr_render_pass_add_texture:
@@ -25,28 +21,41 @@ Assertion `box->x >= 0 && box->y >= 0 &&
 ```
 
 Because this is an `assert()`, it calls `abort()` and takes down the
-compositor immediately.
+compositor immediately. At least two separate bugs lead to it:
 
-The fix was committed to sway upstream (commit `8a60f30`) and released in
-sway 1.12. Debian trixie ships sway 1.10.1 and, as a now-stable release, is
-unlikely to receive a package update to 1.12. A targeted patch to 1.10.1 is
-possible via the stable-updates process, but there is no sign of that
-happening promptly either. See:
+1. **sway: very long window titles.** In `sway_text_node.c`, `max_width` was
+   applied to the source box used for rendering, but not to the Cairo surface
+   backing it. A long enough title needs a surface wider than Cairo allows, so
+   `cairo_image_surface_create` fails. Sway keeps the texture of the previous,
+   shorter title but has already enlarged the source box, which no longer fits
+   inside that texture. Fixed by sway commit
+   [`8a60f30`](https://github.com/swaywm/sway/commit/8a60f30423813f9c0938e1605939db71310c7b50),
+   released in sway 1.11.
+2. **wlroots: rounding with fractional scaling.** With an output scale such as
+   1.25, the floating-point sum `x + width` can come out very slightly larger
+   than the texture, and the assertion fails on a valid draw. Fixed by wlroots
+   commit
+   [`a08acfc`](https://gitlab.freedesktop.org/wlroots/wlroots/-/commit/a08acfcee0261ae9b084c217dd70dd52eea2904a),
+   released in wlroots 0.19.1.
 
+As of 2026-12-19, trixie has neither fix. See:
+
+- https://bugs.debian.org/1132243 (the wlroots bug in trixie; open, with a patch)
 - https://github.com/swaywm/sway/issues/8194
 - https://github.com/swaywm/sway/issues/8932
-- https://bugs.debian.org/1115160
 
 ## The fix
 
 This shim interposes `wlr_render_pass_add_texture` from `libwlroots-0.18`
 via `LD_PRELOAD`. Instead of letting the assertion fire, it validates the
 bounding box first and silently drops the draw call if it is invalid, logging
-a warning to syslog. The result is at worst a momentary rendering glitch
-rather than a compositor crash.
+a warning to syslog. The result is a rendering glitch (a window title or
+surface that isn't drawn) rather than a compositor crash. It guards against
+both bugs, since they reach the same assertion.
 
-The fix belongs in sway/wlroots, not here. This shim is a stop-gap until a
-fixed package is available in trixie.
+The proper fixes are the two upstream commits above. If you can rebuild the
+sway and wlroots packages with them, do that instead. This shim is a stop-gap
+until fixed packages are available in trixie.
 
 ## Files
 
@@ -101,9 +110,17 @@ Check with: `journalctl -f`
 
 ## When to remove this
 
-Once a fixed sway package is available in trixie (either a 1.10.x stable
-update or a 1.12 backport), this shim can be retired. Check with:
+Once trixie has both fixes (in stable updates to its sway and wlroots
+packages), or after upgrading to a release with sway 1.11 or later and
+wlroots 0.19.1 or later, this shim can be retired. It only applies to
+`libwlroots-0.18`. Check with:
 
 ```bash
-apt-cache policy sway
+apt-cache policy sway libwlroots-0.18
+apt changelog sway
+apt changelog libwlroots-0.18
 ```
+
+## Licence
+
+MIT; see [LICENSE](LICENSE).
